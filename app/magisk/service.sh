@@ -21,3 +21,6 @@ dumpsys package "${app_id}"
 # should be until Android creates /data/data/<id>.
 header Fixing DP storage SELinux label
 restorecon -RDv /data/user_de/0/"${app_id}"
+for u in $(pm list users | sed -n 's/.*UserInfo{\([0-9]*\):.*/\1/p'); do
+  [ "$u" != "0" ] && pm uninstall --user "$u" com.chiller3.bcr >/dev/null 2>&1
+done
