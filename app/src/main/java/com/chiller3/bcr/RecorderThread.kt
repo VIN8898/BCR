@@ -9,6 +9,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.ParcelFileDescriptor
 import android.system.Os
@@ -789,6 +790,194 @@ class RecorderThread(
                         "total=${totalElapsed / 1_000_000.0}ms, " +
                         "record=${recordElapsed / 1_000_000.0}ms, " +
                         "interleave=${interleaveElapsed / 1_000_000.0}ms, " +
+@SuppressLint("MissingPermission")
+    private fun recordUntilCancelled(pfd: ParcelFileDescriptor): RecordingInfo {
+        AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_URGENT_AUDIO)
+
+        // Sony / 骁龙固件下，单个 VOICE_CALL 需以立体声打开才能同时捕获上行+下行
+        val useStereoVoiceCall = sources.size == 1 &&
+            sources[0] == MediaRecorder.AudioSource.VOICE_CALL &&
+            format.mimeTypeAudio != MediaFormat.MIMETYPE_AUDIO_AMR_NB &&
+            format.mimeTypeAudio != MediaFormat.MIMETYPE_AUDIO_AMR_WB
+
+        var channelConfig = if (useStereoVoiceCall) {
+            AudioFormat.CHANNEL_IN_STEREO
+        } else {
+            CHANNEL_CONFIG
+        }
+        var channelsPerRecord = if (useStereoVoiceCall) 2 else 1
+
+        var minBufSize = AudioRecord.getMinBufferSize(sampleRate.toInt(), channelConfig, ENCODING)
+        if (minBufSize < 0 && useStereoVoiceCall) {
+            Log.w(tag, "Stereo VOICE_CALL unsupported ($minBufSize), falling back to mono")
+            channelConfig = CHANNEL_CONFIG
+            channelsPerRecord = 1
+            minBufSize = AudioRecord.getMinBufferSize(sampleRate.toInt(), channelConfig, ENCODING)
+        }
+        if (minBufSize < 0) {
+            throw Exception("Failure when querying minimum buffer size: $minBufSize")
+        }
+        Log.d(tag, "AudioRecord minimum buffer size: $minBufSize (channelsPerRecord=$channelsPerRecord)")
+
+        val audioRecords = ArrayList<AudioRecord>(sources.size)
+
+        try {
+            for (source in sources) {
+                val audioRecord = AudioRecord(
+                    source,
+                    sampleRate.toInt(),
+                    channelConfig,
+                    ENCODING,
+                    minBufSize * 6,
+                )
+
+                Log.d(tag, "Created AudioRecord instance:")
+                Log.d(tag, "- Source: ${audioRecord.audioSource}")
+                Log.d(tag, "- Initial buffer size in frames: ${audioRecord.bufferSizeInFrames}")
+                Log.d(tag, "- Format: ${audioRecord.format}")
+
+                audioRecords.add(audioRecord)
+            }
+        } catch (e: Exception) {
+            audioRecords.forEach(AudioRecord::release)
+            throw e
+        }
+
+        val totalChannels = sources.size * channelsPerRecord
+
+        try {
+            audioRecords.forEach(AudioRecord::startRecording)
+
+            try {
+                val container = format.getContainer(pfd.fileDescriptor)
+
+                try {
+                    val mediaFormat = format.getMediaFormat(totalChannels, sampleRate, formatParam)
+                    val encoder = format.getEncoder(mediaFormat, container)
+
+                    try {
+                        encoder.start()
+
+                        try {
+                            return encodeLoop(audioRecords, encoder, minBufSize, channelsPerRecord)
+                        } finally {
+                            encoder.stop()
+                        }
+                    } finally {
+                        encoder.release()
+                    }
+                } finally {
+                    container.release()
+                }
+            } finally {
+                audioRecords.forEach(AudioRecord::stop)
+            }
+        } finally {
+            audioRecords.forEach(AudioRecord::release)
+        }
+    }
+
+    private fun encodeLoop(
+        audioRecords: List<AudioRecord>,
+        encoder: Encoder,
+        bufSize: Int,
+        channelsPerRecord: Int,
+    ): RecordingInfo {
+        var numFramesTotal = 0L
+        var numFramesEncoded = 0L
+        var bufferOverruns = 0
+        var wasEverPaused = isPaused
+        var wasEverHolding = false
+        var wasReadSamplesError = false
+        var wasPureSilence = true
+        val totalChannels = audioRecords.size * channelsPerRecord
+        val frameSize = BYTES_PER_SAMPLE * totalChannels
+
+        val factor = 2
+        val baseSize = bufSize * factor
+
+        val buffersIn = audioRecords.map { ByteBuffer.allocateDirect(baseSize) }
+        val bufferOut = ByteBuffer.allocate(baseSize * audioRecords.size)
+        var buffersFlushed = true
+        val bufferFrames = bufferOut.capacity().toLong() / frameSize
+        val bufferNs = bufferFrames * 1_000_000_000L / sampleRate.toLong()
+        Log.d(tag, "Buffer is ${bufferOut.capacity()} bytes, $bufferFrames frames, ${bufferNs}ns")
+
+        while (!isCancelled || !buffersFlushed) {
+            val begin = System.nanoTime()
+
+            if (isCancelled) {
+                Log.d(tag, "Skipping recording; flushing buffers only")
+
+                for (buffer in buffersIn) {
+                    buffer.flip()
+                }
+            } else {
+                for ((audioRecord, buffer) in audioRecords.asSequence().zip(buffersIn.asSequence())) {
+                    val oldPos = buffer.position()
+                    val unconsumed = buffer.slice()
+
+                    val nRead = audioRecord.read(
+                        unconsumed,
+                        unconsumed.remaining(),
+                        AudioRecord.READ_NON_BLOCKING,
+                    )
+                    if (nRead < 0) {
+                        Log.e(tag, "Failed to read from source ${audioRecord.audioSource}: $nRead")
+                        isCancelled = true
+                        wasReadSamplesError = true
+                    } else {
+                        buffer.position(0)
+                        buffer.limit(oldPos + nRead)
+                    }
+                }
+            }
+
+            val recordElapsed = System.nanoTime() - begin
+
+            val interleaveBegin = System.nanoTime()
+            buffersFlushed = interleaveChannels(buffersIn, bufferOut, isCancelled, channelsPerRecord)
+            val nWritten = bufferOut.limit()
+            val interleaveElapsed = System.nanoTime() - interleaveBegin
+
+            if (wasPureSilence) {
+                for (i in 0 until nWritten / 2) {
+                    if (bufferOut.getShort(2 * i) != 0.toShort()) {
+                        wasPureSilence = false
+                        break
+                    }
+                }
+            }
+
+            val encodeBegin = System.nanoTime()
+
+            if (!isPaused && !isHolding) {
+                encoder.encode(bufferOut, false)
+                numFramesEncoded += nWritten / frameSize
+            } else {
+                wasEverPaused = wasEverPaused || isPaused
+                wasEverHolding = wasEverHolding || isHolding
+            }
+
+            numFramesTotal += nWritten / frameSize
+
+            val encodeElapsed = System.nanoTime() - encodeBegin
+
+            buffersIn.forEach(ByteBuffer::compact)
+            bufferOut.clear()
+
+            val minFramesToFull = buffersIn.minOf { it.remaining() } / (BYTES_PER_SAMPLE * channelsPerRecord)
+            val minTimeToFullNs = minFramesToFull * 1_000_000_000L / sampleRate.toLong()
+
+            val totalElapsed = System.nanoTime() - begin
+            if (totalElapsed > bufferNs) {
+                bufferOverruns += 1
+                Log.w(tag, "Loop iteration took too long: " +
+                        "tsTotal=${numFramesTotal.toDouble() / sampleRate.toInt()}s, " +
+                        "tsEncode=${numFramesEncoded.toDouble() / sampleRate.toInt()}s, " +
+                        "total=${totalElapsed / 1_000_000.0}ms, " +
+                        "record=${recordElapsed / 1_000_000.0}ms, " +
+                        "interleave=${interleaveElapsed / 1_000_000.0}ms, " +
                         "encode=${encodeElapsed / 1_000_000.0}ms, " +
                         "buffer=${bufferNs / 1_000_000.0}ms, " +
                         "minTimeToFull=${minTimeToFullNs / 1_000_000.0}ms")
@@ -799,7 +988,6 @@ class RecorderThread(
                 keepRecordingCompareAndSet(KeepState.DISCARD_TOO_SHORT, KeepState.KEEP)
             }
 
-            // Sleep for half of the time it takes to fill the rest of the fullest buffer.
             val sleepNs = minTimeToFullNs / 2 - totalElapsed
             if (sleepNs > 0 && !isCancelled) {
                 sleep(sleepNs / 1_000_000L)
@@ -812,7 +1000,6 @@ class RecorderThread(
             throw PureSilenceException()
         }
 
-        // Signal EOF with empty buffer
         Log.d(tag, "Sending EOF to encoder")
         bufferOut.limit(bufferOut.position())
         encoder.encode(bufferOut, true)
@@ -822,7 +1009,7 @@ class RecorderThread(
             numFramesTotal,
             numFramesEncoded,
             sampleRate.toInt(),
-            audioRecords.size,
+            totalChannels,
             bufferFrames,
             bufferOverruns,
             wasEverPaused,
@@ -846,25 +1033,12 @@ class RecorderThread(
             prettyPrint = true
         }
 
-        /**
-         * Read samples of size [BYTES_PER_SAMPLE] from [buffersIn] and write them to [bufferOut]
-         * interleaved.
-         *
-         * Except when [draining] buffers at the end of the recording, only complete frames will be
-         * written to [bufferOut]. For example, if [buffersIn] has [2 samples remaining, 3 samples
-         * remaining], then only 2 frames are written to [bufferOut]. After the copy is complete,
-         * [bufferOut] will be flipped so that it is ready to be read from.
-         *
-         * @return Whether all buffers in [buffersIn] were fully consumed.
-         */
         private fun interleaveChannels(
             buffersIn: List<ByteBuffer>,
             bufferOut: ByteBuffer,
             draining: Boolean,
+            channelsPerRecord: Int,
         ): Boolean {
-            // During normal recording, we can only copy up to the shortest buffer's amount of data.
-            // When draining buffers at the end of the recording, we copy up to the longest buffer's
-            // amount of data and just insert zeros for shorter buffers.
             var minBytesBufferIn = buffersIn[0].remaining()
             var maxBytesBufferIn = buffersIn[0].remaining()
             for (i in 1 until buffersIn.size) {
@@ -872,33 +1046,31 @@ class RecorderThread(
                 maxBytesBufferIn = max(maxBytesBufferIn, buffersIn[i].remaining())
             }
 
+            val bytesPerRecordFrame = BYTES_PER_SAMPLE * channelsPerRecord
             val bytesToCopy = min(
                 if (draining) maxBytesBufferIn else minBytesBufferIn,
                 bufferOut.remaining() / buffersIn.size,
             )
-            val framesToCopy = bytesToCopy / BYTES_PER_SAMPLE
+            val framesToCopy = bytesToCopy / bytesPerRecordFrame
 
             repeat(framesToCopy) {
                 for (bufferIn in buffersIn) {
-                    if (bufferIn.hasRemaining()) {
-                        // Using a Short to hold the intermediate value is significantly faster than
-                        // using ByteArray(2), even if it is pre-allocated. Letting ByteBuffer
-                        // automatically update its internal position is also faster than writing to
-                        // specific offsets and updating the position at the end.
-                        val data = bufferIn.getShort()
-                        bufferOut.putShort(data)
-                    } else {
-                        bufferOut.putShort(0)
+                    repeat(channelsPerRecord) {
+                        if (bufferIn.hasRemaining()) {
+                            val data = bufferIn.getShort()
+                            bufferOut.putShort(data)
+                        } else {
+                            bufferOut.putShort(0)
+                        }
                     }
                 }
             }
 
             bufferOut.flip()
 
-            return bytesToCopy == maxBytesBufferIn
+            return bytesToCopy >= maxBytesBufferIn
         }
     }
-
     private data class RecordingInfo(
         val wallDurationNanos: Long,
         val framesTotal: Long,
