@@ -48,20 +48,6 @@ import kotlin.math.max
 import kotlin.math.min
 import android.os.Process as AndroidProcess
 
-/**
- * Captures call audio and encodes it into an output file in the user's selected directory or the
- * fallback/default directory.
- *
- * @constructor Create a thread for recording a call. Note that the system only has a single
- * [MediaRecorder.AudioSource.VOICE_CALL] stream. If multiple calls are being recorded, the recorded
- * audio for each call may not be as expected.
- * @param context Used for querying shared preferences and accessing files via SAF. A reference is
- * kept in the object.
- * @param listener Used for sending completion notifications. The listener is called from this
- * thread, not the main thread.
- * @param parentCall Used for determining the output filename. References to it and its children are
- * kept in the object.
- */
 class RecorderThread(
     private val context: Context,
     private val listener: OnRecordingCompletedListener,
@@ -77,7 +63,6 @@ class RecorderThread(
         COMPLETED,
     }
 
-    // Thread state
     @Volatile var state = State.NOT_STARTED
         private set
     @Volatile private var isCancelled = false
@@ -88,13 +73,6 @@ class RecorderThread(
         DISCARD_TOO_SHORT,
     }
 
-    /**
-     * Whether to preserve the recording.
-     *
-     * This is initially set to null while the [RecordRule]s are being processed. Once computed,
-     * this field is set to the computed value. The value can be changed, including from other
-     * threads, in case the user wants to override the rules during the middle of the call.
-     */
     private val _keepRecording = AtomicReference<KeepState>()
     var keepRecording: KeepState?
         get() = _keepRecording.get()
@@ -117,12 +95,6 @@ class RecorderThread(
         }
     }
 
-    /**
-     * Whether the user paused the recording.
-     *
-     * Safe to update from other threads.
-     */
-    // Pause state
     @Volatile var isPaused = false
         set(value) {
             field = value
@@ -131,11 +103,6 @@ class RecorderThread(
             listener.onRecordingStateChanged(this)
         }
 
-    /**
-     * Whether the call is currently on hold.
-     *
-     * Safe to update from other threads.
-     */
     @Volatile var isHolding = false
         set(value) {
             field = value
@@ -144,7 +111,6 @@ class RecorderThread(
             listener.onRecordingStateChanged(this)
         }
 
-    // Filename
     private val callMetadataCollector = CallMetadataCollector(context, parentCall)
     private val outputFilenameGenerator = OutputFilenameGenerator(context)
     private val dirUtils = OutputDirUtils(context, outputFilenameGenerator.redactor)
@@ -153,19 +119,16 @@ class RecorderThread(
 
     private val minDuration: Int
 
-    // Format
     private val format: Format
     private val formatParam: UInt?
     private val sampleRate: UInt
 
-    // Logging
     private lateinit var logcatPath: OutputPath
     private lateinit var logcatFile: DocumentFile
     private lateinit var logcatProcess: Process
 
     private var wallBeginNanos = 0L
 
-    // Sources
     private val sources: Array<Int>
 
     init {
@@ -210,7 +173,6 @@ class RecorderThread(
             RecordRule.evaluate(context, rules, numbers, metadata.direction, metadata.simSlot)
         } catch (e: Exception) {
             Log.w(tag, "Failed to evaluate record rules", e)
-            // Err on the side of caution.
             RecordRule.Action.Save(initialState = RecordRule.InitialState.RECORDING)
         }
 
@@ -274,8 +236,6 @@ class RecorderThread(
                 var recordingInfo: RecordingInfo? = null
 
                 try {
-                    // The file must be seekable so that the audio file header can be updated when
-                    // the recording ends.
                     dirUtils.openFile(outputDocFile, read = true, write = true, truncate = true)
                         .use {
                             recordingInfo = recordUntilCancelled(it)
@@ -350,8 +310,6 @@ class RecorderThread(
             try {
                 val logcatOutput = stopLogcat()
 
-                // Log files are always kept when an error occurs to avoid the hassle of having the
-                // user manually enable debug mode and needing to reproduce the problem.
                 if (prefs.isDebugMode || status is Status.Failed) {
                     additionalFiles.add(logcatOutput)
                 } else {
@@ -378,14 +336,6 @@ class RecorderThread(
         }
     }
 
-    /**
-     * Cancel current recording. This stops capturing audio after processing the next minimum buffer
-     * size, but the thread does not exit until all data encoded so far has been written to the
-     * output file.
-     *
-     * If called before [start], the thread will not record any audio not create an output file. In
-     * this scenario, the status will be reported as [Status.Cancelled].
-     */
     fun cancel() {
         Log.d(tag, "Requested cancellation")
         isCancelled = true
@@ -409,9 +359,6 @@ class RecorderThread(
         logcatPath = getLogcatPath()
         logcatFile = dirUtils.createFileInDefaultDir(logcatPath.value, MIME_LOGCAT)
         logcatProcess = ProcessBuilder("logcat", "*:V")
-            // This is better than -f because the logcat implementation calls fflush() when the
-            // output stream is stdout. logcatFile is guaranteed to have file:// scheme because it's
-            // created in the default output directory.
             .redirectOutput(logcatFile.uri.toFile())
             .redirectErrorStream(true)
             .start()
@@ -428,8 +375,6 @@ class RecorderThread(
             try {
                 Log.d(tag, "Stopping log file")
 
-                // Give logcat a bit of time to flush the output. It does not have any special
-                // handling to flush buffers when interrupted.
                 sleep(1000)
 
                 logcatProcess.destroy()
@@ -497,8 +442,6 @@ class RecorderThread(
             )
             val metadataBytes = JSON_FORMAT.encodeToString(metadataJson).toByteArray()
 
-            // Always create in the default directory and then move to ensure that we don't race
-            // with the direct boot file migration process.
             var metadataFile = dirUtils.createFileInDefaultDir(path, MIME_METADATA)
             dirUtils.openFile(metadataFile, write = true, truncate = true).use {
                 writeFully(it.fileDescriptor, metadataBytes, 0, metadataBytes.size)
@@ -524,13 +467,6 @@ class RecorderThread(
         }
     }
 
-    /**
-     * Delete files older than the specified retention period.
-     *
-     * The "current time" is [CallMetadata.timestamp], not the actual current time. The timestamp of
-     * past recordings is based on the filename, not the file modification time. Incorrectly-named
-     * files are ignored.
-     */
     private fun processRetention() {
         val directory = prefs.outputDirOrDefault.toDocumentFile(context)
 
@@ -577,220 +513,7 @@ class RecorderThread(
         }
     }
 
-    /**
-     * Record from [sources], with interleaving channels, until [cancel] is called or an audio
-     * capture or encoding error occurs.
-     *
-     * [pfd] does not get closed by this method.
-     */
     @SuppressLint("MissingPermission")
-    private fun recordUntilCancelled(pfd: ParcelFileDescriptor): RecordingInfo {
-        AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_URGENT_AUDIO)
-
-        val minBufSize = AudioRecord.getMinBufferSize(sampleRate.toInt(), CHANNEL_CONFIG, ENCODING)
-        if (minBufSize < 0) {
-            throw Exception("Failure when querying minimum buffer size: $minBufSize")
-        }
-        Log.d(tag, "AudioRecord minimum buffer size: $minBufSize")
-
-        val audioRecords = ArrayList<AudioRecord>(sources.size)
-
-        try {
-            for (source in sources) {
-                val audioRecord = AudioRecord(
-                    source,
-                    sampleRate.toInt(),
-                    CHANNEL_CONFIG,
-                    ENCODING,
-                    // On some devices, MediaCodec occasionally has sudden spikes in processing time, so
-                    // use a larger internal buffer to reduce the chance of overrun on the recording
-                    // side.
-                    minBufSize * 6,
-                )
-
-                Log.d(tag, "Created AudioRecord instance:")
-                Log.d(tag, "- Source: ${audioRecord.audioSource}")
-                Log.d(tag, "- Initial buffer size in frames: ${audioRecord.bufferSizeInFrames}")
-                Log.d(tag, "- Format: ${audioRecord.format}")
-
-                audioRecords.add(audioRecord)
-            }
-        } catch (e: Exception) {
-            audioRecords.forEach(AudioRecord::release)
-            throw e
-        }
-
-        // Where's my RAII? :(
-        try {
-            audioRecords.forEach(AudioRecord::startRecording)
-
-            try {
-                val container = format.getContainer(pfd.fileDescriptor)
-
-                try {
-                    val mediaFormat = format.getMediaFormat(sources.size, sampleRate, formatParam)
-                    val encoder = format.getEncoder(mediaFormat, container)
-
-                    try {
-                        encoder.start()
-
-                        try {
-                            return encodeLoop(audioRecords, encoder, minBufSize)
-                        } finally {
-                            encoder.stop()
-                        }
-                    } finally {
-                        encoder.release()
-                    }
-                } finally {
-                    container.release()
-                }
-            } finally {
-                audioRecords.forEach(AudioRecord::stop)
-            }
-        } finally {
-            audioRecords.forEach(AudioRecord::release)
-        }
-    }
-
-    /**
-     * Main loop for encoding captured raw audio into an output file.
-     *
-     * The loop runs forever until [cancel] is called. At that point, no further data will be read
-     * from any of the [audioRecords] and the remaining output data from [encoder] will be written
-     * to the output file. If any of the [audioRecords] fails to capture data, the loop will behave
-     * as if [cancel] was called (ie. abort, but ensuring that the output file is valid).
-     *
-     * The approximate amount of time to cancel reading from the audio source is the time it takes
-     * to process the minimum buffer size. Additionally, additional time is needed to write out the
-     * remaining encoded data to the output file.
-     *
-     * @param audioRecords [AudioRecord.startRecording] must have been called on every instance
-     * @param encoder [Encoder.start] must have been called
-     * @param bufSize Minimum buffer size for each [AudioRecord.read] operation
-     *
-     * @throws Exception if the audio recorder or encoder encounters an error
-     */
-    private fun encodeLoop(
-        audioRecords: List<AudioRecord>,
-        encoder: Encoder,
-        bufSize: Int,
-    ): RecordingInfo {
-        var numFramesTotal = 0L
-        var numFramesEncoded = 0L
-        var bufferOverruns = 0
-        var wasEverPaused = isPaused
-        var wasEverHolding = false
-        var wasReadSamplesError = false
-        var wasPureSilence = true
-        val frameSize = BYTES_PER_SAMPLE * audioRecords.size
-
-        // Use a slightly larger buffer to reduce the chance of problems under load.
-        val factor = 2
-        val baseSize = bufSize * factor
-
-        // Input buffers for each AudioRecord.
-        val buffersIn = audioRecords.map { ByteBuffer.allocateDirect(baseSize) }
-        // Output buffer for interleaved channels. This is intentionally not a direct ByteBuffer
-        // because it's only ever accessed from the JVM side. This makes the interleaving much
-        // faster compared to using a direct ByteBuffer.
-        val bufferOut = ByteBuffer.allocate(baseSize * audioRecords.size)
-        // Whether all input buffers have been flushed (encoded to bufferOut).
-        var buffersFlushed = true
-        // Size of output buffer in frames.
-        val bufferFrames = bufferOut.capacity().toLong() / frameSize
-        // Size of output buffer in nanoseconds.
-        val bufferNs = bufferFrames * 1_000_000_000L / sampleRate.toLong()
-        Log.d(tag, "Buffer is ${bufferOut.capacity()} bytes, $bufferFrames frames, ${bufferNs}ns")
-
-        while (!isCancelled || !buffersFlushed) {
-            val begin = System.nanoTime()
-
-            // We potentially still need to encode any remaining data in the buffers when the call
-            // ends or the recording fails.
-            if (isCancelled) {
-                Log.d(tag, "Skipping recording; flushing buffers only")
-
-                for (buffer in buffersIn) {
-                    buffer.flip()
-                }
-            } else {
-                for ((audioRecord, buffer) in audioRecords.asSequence().zip(buffersIn.asSequence())) {
-                    val oldPos = buffer.position()
-
-                    // AudioRecord.read() only supports writing to the beginning of the buffer, so
-                    // give it the empty slice of the buffer to work with.
-                    val unconsumed = buffer.slice()
-
-                    // We do a non-blocking read because on Samsung devices, when the call ends, the
-                    // audio device immediately stops producing data and blocks forever until the
-                    // next call is active.
-                    val nRead = audioRecord.read(
-                        unconsumed,
-                        unconsumed.remaining(),
-                        AudioRecord.READ_NON_BLOCKING,
-                    )
-                    if (nRead < 0) {
-                        Log.e(tag, "Failed to read from source ${audioRecord.audioSource}: $nRead")
-                        isCancelled = true
-                        wasReadSamplesError = true
-                    } else {
-                        // New data might not have been added and there might be old data to encode.
-                        buffer.position(0)
-                        buffer.limit(oldPos + nRead)
-                    }
-                }
-            }
-
-            val recordElapsed = System.nanoTime() - begin
-
-            val interleaveBegin = System.nanoTime()
-            buffersFlushed = interleaveChannels(buffersIn, bufferOut, isCancelled)
-            val nWritten = bufferOut.limit()
-            val interleaveElapsed = System.nanoTime() - interleaveBegin
-
-            if (wasPureSilence) {
-                for (i in 0 until nWritten / 2) {
-                    if (bufferOut.getShort(2 * i) != 0.toShort()) {
-                        wasPureSilence = false
-                        break
-                    }
-                }
-            }
-
-            val encodeBegin = System.nanoTime()
-
-            // If paused by the user or holding, keep recording, but throw away the data.
-            if (!isPaused && !isHolding) {
-                encoder.encode(bufferOut, false)
-                numFramesEncoded += nWritten / frameSize
-            } else {
-                wasEverPaused = wasEverPaused || isPaused
-                wasEverHolding = wasEverHolding || isHolding
-            }
-
-            numFramesTotal += nWritten / frameSize
-
-            val encodeElapsed = System.nanoTime() - encodeBegin
-
-            // Move unused data in the input buffers to the beginning. Clear output buffer since it
-            // is guaranteed to have been fully written to the container.
-            buffersIn.forEach(ByteBuffer::compact)
-            bufferOut.clear()
-
-            val minSamplesToFull = buffersIn.minOf { it.remaining() } / BYTES_PER_SAMPLE
-            val minTimeToFullNs = minSamplesToFull * 1_000_000_000L / sampleRate.toLong()
-
-            val totalElapsed = System.nanoTime() - begin
-            if (totalElapsed > bufferNs) {
-                bufferOverruns += 1
-                Log.w(tag, "Loop iteration took too long: " +
-                        "tsTotal=${numFramesTotal.toDouble() / sampleRate.toInt()}s, " +
-                        "tsEncode=${numFramesEncoded.toDouble() / sampleRate.toInt()}s, " +
-                        "total=${totalElapsed / 1_000_000.0}ms, " +
-                        "record=${recordElapsed / 1_000_000.0}ms, " +
-                        "interleave=${interleaveElapsed / 1_000_000.0}ms, " +
-@SuppressLint("MissingPermission")
     private fun recordUntilCancelled(pfd: ParcelFileDescriptor): RecordingInfo {
         AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_URGENT_AUDIO)
 
@@ -1071,6 +794,7 @@ class RecorderThread(
             return bytesToCopy >= maxBytesBufferIn
         }
     }
+
     private data class RecordingInfo(
         val wallDurationNanos: Long,
         val framesTotal: Long,
@@ -1131,27 +855,8 @@ class RecorderThread(
     }
 
     interface OnRecordingCompletedListener {
-        /**
-         * Called when the pause state, keep state, or output filename are changed.
-         */
         fun onRecordingStateChanged(thread: RecorderThread)
 
-        /**
-         * Called when the recording completes, successfully or otherwise. [file] is the output
-         * file.
-         *
-         * [file] may be null in several scenarios:
-         * * The call matched a record rule that defaults to discarding the recording
-         * * The user intentionally chose to discard the recording via the notification
-         * * The output file could not be created
-         * * The thread was cancelled before it started
-         *
-         * Note that for most errors, the output file is *not* deleted.
-         *
-         * [additionalFiles] are additional files associated with the main output file and should be
-         * deleted along with the main file if the user chooses to do so via the notification. These
-         * files may exist even if [file] is null (eg. the log file).
-         */
         fun onRecordingCompleted(
             thread: RecorderThread,
             file: OutputFile?,
