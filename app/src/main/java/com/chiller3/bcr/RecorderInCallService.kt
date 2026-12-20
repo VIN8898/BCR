@@ -38,49 +38,25 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
     private lateinit var prefs: Preferences
     private lateinit var notifications: Notifications
 
-    /**
-     * Notification ID to use for the foreground service. Throughout the lifetime of the service, it
-     * may be associated with different calls. It is not cancelled until all recorders exit.
-     */
     private val foregroundNotificationId by lazy {
         prefs.nextNotificationId
     }
 
-    /**
-     * Notification IDs and their associated recorders. This indicates the desired state of the
-     * notifications. It may not match the actual state until [updateForegroundState] is called.
-     */
     private val notificationIdsToRecorders = HashMap<Int, RecorderThread>()
 
     private data class NotificationState(
         @StringRes val titleResId: Int,
         val message: String?,
-        // We don't store the intents because Intent does not override equals()
         val actionsResIds: List<Int>,
     )
 
-    /**
-     * All notification IDs currently shown, along with their state. This is used to determine which
-     * notifications should be cancelled after items are removed from [notificationIdsToRecorders].
-     * The state is used for only applying updates when the state actually changes. Otherwise,
-     * Android will block updates if they exceed the rate limit (10 updates per second).
-     */
     private val allNotificationIds = HashMap<Int, NotificationState>()
 
-    /**
-     * Recording threads for each active call. When a call is disconnected, it is immediately
-     * removed from this map.
-     */
     private val callsToRecorders = HashMap<Call, RecorderThread>()
 
-    /**
-     * Token value for all intents received by this instance of the service.
-     *
-     * For the pause/resume functionality, we cannot use a bound service because [InCallService]
-     * uses its own non-extensible [onBind] implementation. So instead, we rely on [onStartCommand].
-     * However, because this service is required to be exported, the intents could potentially come
-     * from third party apps and we don't want those interfering with the recordings.
-     */
+    private val activeCalls = LinkedHashSet<Call>()
+    private var floatingButton: FloatingRecordButton? = null
+
     private val token = Random.nextBytes(128)
 
     private val callback = object : Call.Callback() {
@@ -96,9 +72,6 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
             Log.d(TAG, "onDetailsChanged: $call, $details")
 
             handleDetailsChange(call, details)
-
-            // Due to firmware bugs, on older Samsung firmware, this callback (with the DISCONNECTED
-            // state) is the only notification we receive that a call ended
             handleStateChange(call, null)
         }
 
@@ -113,9 +86,6 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
     private fun createActionIntent(notificationId: Int, action: String): Intent =
         Intent(this, RecorderInCallService::class.java).apply {
             this.action = action
-            // The URI is not used for anything besides ensuring that the PendingIntents across
-            // different notifications are unique. PendingIntent treats Intents that differ only in
-            // the extras as the same.
             data = Uri.fromParts("notification", notificationId.toString(), null)
             putExtra(EXTRA_TOKEN, token)
             putExtra(EXTRA_NOTIFICATION_ID, notificationId)
@@ -129,7 +99,13 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
         notifications = Notifications(this)
     }
 
-    /** Handle intents triggered from notification actions for pausing and resuming. */
+    override fun onDestroy() {
+        floatingButton?.hide()
+        floatingButton = null
+        activeCalls.clear()
+        super.onDestroy()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             val receivedToken = intent?.getByteArrayExtra(EXTRA_TOKEN)
@@ -160,54 +136,25 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
             Log.w(TAG, "Failed to handle intent: $intent", e)
         }
 
-        // All actions are oneshot actions that should not be redelivered if a restart occurs
         stopSelf(startId)
         return START_NOT_STICKY
     }
 
-    /**
-     * Always called when the telephony framework becomes aware of a new call.
-     *
-     * This is the entry point for a new call. [callback] is always registered to keep track of
-     * state changes.
-     */
     override fun onCallAdded(call: Call) {
         super.onCallAdded(call)
         Log.d(TAG, "onCallAdded: $call")
 
-        // The callback is unregistered in requestStopRecording()
         call.registerCallback(callback)
-
-        // In case the call is already in the active state
         handleStateChange(call, null)
     }
 
-    /**
-     * Called when the telephony framework destroys a call.
-     *
-     * This will request the cancellation of the recording, even if [call] happens to not be in one
-     * of the disconnecting states.
-     *
-     * This is NOT guaranteed to be called, notably on older Samsung firmware, due to bugs in the
-     * telephony framework. As a result, [handleStateChange] stop the recording if the call enters a
-     * disconnecting state.
-     */
     override fun onCallRemoved(call: Call) {
         super.onCallRemoved(call)
         Log.d(TAG, "onCallRemoved: $call")
 
-        // Unconditionally request the recording to stop, even if it's not in a disconnecting state
-        // since no further events will be received for the call.
         requestStopRecording(call)
     }
 
-    /**
-     * Start or stop recording based on the [call] state.
-     *
-     * If the state is [Call.STATE_ACTIVE], then recording will begin. If the state is either
-     * [Call.STATE_DISCONNECTING] or [Call.STATE_DISCONNECTED], then the cancellation of the active
-     * recording will be requested. If [state] is null, then the call state is queried from [call].
-     */
     private fun handleStateChange(call: Call, state: Int?) {
         val callState = state ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             call.details.state
@@ -221,23 +168,69 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
         if (call.parent != null) {
             Log.v(TAG, "Ignoring state change of conference call child")
         } else if (callState == Call.STATE_ACTIVE || (prefs.recordDialingState && callState == Call.STATE_DIALING)) {
-            startRecording(call)
+            if (isCallRecordable(call)) {
+                activeCalls.add(call)
+                showFloatingButton()
+            }
         } else if (callState == Call.STATE_DISCONNECTING || callState == Call.STATE_DISCONNECTED) {
-            // This is necessary because onCallRemoved() might not be called due to firmware bugs
             requestStopRecording(call)
         }
 
         callsToRecorders[call]?.isHolding = callState == Call.STATE_HOLDING
     }
 
-    /**
-     * Start a [RecorderThread] for [call].
-     *
-     * If call recording is disabled or the required permissions aren't granted, then no
-     * [RecorderThread] will be created.
-     *
-     * This function is idempotent.
-     */
+    private fun isCallRecordable(call: Call): Boolean {
+        if (!prefs.isCallRecordingEnabled) return false
+        if (!Permissions.haveRequired(this)) return false
+        val callPackage = call.details.accountHandle?.componentName?.packageName
+        if (callPackage != PHONE_PACKAGE && !prefs.recordTelecomApps) return false
+        return true
+    }
+
+    private fun computeButtonState(): FloatingRecordButton.State {
+        val targetCall = activeCalls.lastOrNull() ?: return FloatingRecordButton.State.IDLE
+        val recorder = callsToRecorders[targetCall] ?: return FloatingRecordButton.State.IDLE
+        return if (recorder.isPaused) {
+            FloatingRecordButton.State.PAUSED
+        } else {
+            FloatingRecordButton.State.RECORDING
+        }
+    }
+
+    private fun syncFloatingButtonState() {
+        floatingButton?.setState(computeButtonState())
+    }
+
+    private fun showFloatingButton() {
+        if (floatingButton == null) {
+            floatingButton = FloatingRecordButton(
+                context = this,
+                onTap = { handleButtonTap() },
+                onLongPress = { handleButtonLongPress() },
+            )
+        }
+        floatingButton?.show(computeButtonState())
+    }
+
+    private fun handleButtonTap() {
+        val targetCall = activeCalls.lastOrNull() ?: return
+        val recorder = callsToRecorders[targetCall]
+        if (recorder == null) {
+            startRecording(targetCall)
+        } else if (!recorder.isHolding) {
+            recorder.isPaused = !recorder.isPaused
+        }
+        syncFloatingButtonState()
+    }
+
+    private fun handleButtonLongPress() {
+        val targetCall = activeCalls.lastOrNull() ?: return
+        if (callsToRecorders.containsKey(targetCall)) {
+            stopRecorderOnly(targetCall)
+            syncFloatingButtonState()
+        }
+    }
+
     private fun startRecording(call: Call) {
         if (!prefs.isCallRecordingEnabled) {
             Log.v(TAG, "Call recording is disabled")
@@ -270,40 +263,24 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
         }
     }
 
-    /**
-     * Request the cancellation of the [RecorderThread].
-     *
-     * The [RecorderThread] is immediately removed from [callsToRecorders], but will remain in
-     * [notificationIdsToRecorders] to keep the foreground service alive until the [RecorderThread]
-     * exits and reports its status. The thread may exit and be removed from [callsToRecorders]
-     * before this function is called if an error occurs during recording.
-     *
-     * This function will also unregister [callback] from the call since it's no longer necessary to
-     * track further state changes.
-     *
-     * This function is idempotent.
-     */
+    private fun stopRecorderOnly(call: Call) {
+        val recorder = callsToRecorders.remove(call)
+        recorder?.cancel()
+    }
+
     private fun requestStopRecording(call: Call) {
-        // This is safe to call multiple times in the AOSP implementation and also in heavily
-        // modified builds, like Samsung's firmware. If this ever becomes a problem, we can keep
-        // track of which calls have callbacks registered.
         call.unregisterCallback(callback)
+        activeCalls.remove(call)
+        stopRecorderOnly(call)
 
-        val recorder = callsToRecorders[call]
-        if (recorder != null) {
-            recorder.cancel()
-
-            callsToRecorders.remove(call)
-
-            // Don't change the foreground state until the thread has exited
+        if (activeCalls.isEmpty()) {
+            floatingButton?.hide()
+            floatingButton = null
+        } else {
+            syncFloatingButtonState()
         }
     }
 
-    /**
-     * Notify the recording thread of call details changes.
-     *
-     * The recording thread uses call details for generating filenames.
-     */
     private fun handleDetailsChange(call: Call, details: Call.Details) {
         val parentCall = call.parent
         val recorder = if (parentCall != null) {
@@ -315,24 +292,17 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
         recorder?.onCallDetailsChanged(call, details)
     }
 
-    /**
-     * Move to foreground, creating a persistent notification, when there are active calls or
-     * recording threads that haven't finished exiting yet.
-     */
     private fun updateForegroundState() {
         if (notificationIdsToRecorders.isEmpty()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
-            // Cancel and remove notifications for recorders that have exited
             for (notificationId in allNotificationIds.keys.minus(notificationIdsToRecorders.keys)) {
-                // The foreground notification will be overwritten
                 if (notificationId != foregroundNotificationId) {
                     notificationManager.cancel(notificationId)
                 }
                 allNotificationIds.remove(notificationId)
             }
 
-            // Reassign the foreground notification to another recorder
             if (foregroundNotificationId !in notificationIdsToRecorders) {
                 val iterator = notificationIdsToRecorders.iterator()
                 val (notificationId, recorder) = iterator.next()
@@ -342,7 +312,6 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
                 notificationIdsToRecorders[foregroundNotificationId] = recorder
             }
 
-            // Create/update notifications
             for ((notificationId, recorder) in notificationIdsToRecorders) {
                 val titleResId: Int
                 val actionResIds = mutableListOf<Int>()
@@ -357,7 +326,6 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
                     RecorderThread.State.RECORDING -> {
                         if (recorder.isHolding) {
                             titleResId = R.string.notification_recording_on_hold
-                            // Don't allow changing the pause state while holding
                         } else if (recorder.isPaused) {
                             titleResId = R.string.notification_recording_paused
                             actionResIds.add(R.string.notification_action_resume)
@@ -412,7 +380,6 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
                     actionResIds,
                 )
                 if (state == allNotificationIds[notificationId]) {
-                    // Avoid rate limiting
                     continue
                 }
 
@@ -433,26 +400,22 @@ class RecorderInCallService : InCallService(), RecorderThread.OnRecordingComplet
 
             notifications.vibrateIfEnabled(Notifications.CHANNEL_ID_PERSISTENT)
         }
+
+        syncFloatingButtonState()
     }
 
     private fun onRecorderExited(recorder: RecorderThread) {
-        // This may be an early exit if an error occurred while recording or if the call matched an
-        // "ignore" rule. Make sure we stop receiving state changes for this call or else a new
-        // recorder thread might be started.
         val call = callsToRecorders.entries.find { it.value === recorder }?.key
         if (call != null) {
             Log.w(TAG, "$recorder exited before cancellation")
             callsToRecorders.remove(call)
-            requestStopRecording(call)
         }
 
-        // The notification no longer needs to be shown. If this recorder was associated with the
-        // foreground service notification, updateForegroundState() will reassign
-        // foregroundNotificationId to another recorder.
         assert(notificationIdsToRecorders.entries.removeIf { it.value === recorder }) {
             "$recorder not found"
         }
 
+        syncFloatingButtonState()
         updateForegroundState()
     }
 
